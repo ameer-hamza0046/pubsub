@@ -3,6 +3,7 @@
 #include <chrono>
 #include <client.hpp>
 #include <csignal>
+#include <memory>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -63,8 +64,9 @@ void print_help() {
 
 // --- BACKGROUND ROUTINES ---
 
-void stress_routine(std::string endpoint, std::string topic, int count) {
-    Client stressClient(endpoint);
+void stress_routine(std::vector<std::string> gateways, std::string topic,
+                    int count) {
+    Client stressClient(gateways);
     int sent = 0;
     while (g_stress_active && sent < count) {
         std::string msg = "stress-msg-" + std::to_string(sent);
@@ -82,8 +84,8 @@ void stress_routine(std::string endpoint, std::string topic, int count) {
     g_stress_active = false;
 }
 
-void monitor_routine(std::string endpoint) {
-    Client monitorClient(endpoint);
+void monitor_routine(std::vector<std::string> gateways) {
+    Client monitorClient(gateways);
     safe_print("[Monitor] Background thread started.");
 
     while (g_monitor_active) {
@@ -157,18 +159,38 @@ void monitor_routine(std::string endpoint) {
 
 // --- MAIN ---
 
-int main() {
+int main(int argc, char** argv) {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
+    // --state FILE: a durable producer ID (see client.hpp). After a crash
+    // the next run with the same file finishes the unacknowledged publish
+    // exactly once. Without it, each run is a new producer. (The stress
+    // thread's publishes always use their own new producer.)
+    std::string state_file;
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::string(argv[i]) == "--state") state_file = argv[i + 1];
+
+    // One gateway endpoint per line; the client fails over between them.
     const std::string config_path = "config/client.conf";
-    std::string gatewayEndpoint;
-    if (!read_one_line(config_path, gatewayEndpoint)) {
-        gatewayEndpoint = "tcp://127.0.0.1:6000";
+    std::vector<std::string> gateways;
+    if (!read_all_lines(config_path, gateways)) {
+        gateways = {"tcp://127.0.0.1:6001"};
+        std::cerr << "[MAIN] Could not read " << config_path << ", using "
+                  << gateways[0] << "\n";
     }
 
-    Client client(gatewayEndpoint);
-    std::cout << "Connected to Gateway at " << gatewayEndpoint << "\n";
+    std::unique_ptr<Client> clientPtr;
+    try {
+        clientPtr = std::make_unique<Client>(gateways, state_file);
+    } catch (const std::exception& e) {
+        std::cerr << "[MAIN] " << e.what() << "\n";
+        return 1;
+    }
+    Client& client = *clientPtr;
+    std::cout << "Gateways:";
+    for (const auto& g : gateways) std::cout << " " << g;
+    std::cout << "\n";
     print_help();
 
     std::string line;
@@ -253,7 +275,7 @@ int main() {
                     g_monitor_active = true;
                     if (g_monitor_thread.joinable()) g_monitor_thread.join();
                     g_monitor_thread =
-                        std::thread(monitor_routine, gatewayEndpoint);
+                        std::thread(monitor_routine, gateways);
                 }
             } else if (subcmd == "stop") {
                 if (!g_monitor_active)
@@ -291,7 +313,7 @@ int main() {
                         g_stress_active = true;
                         if (g_stress_thread.joinable()) g_stress_thread.join();
                         g_stress_thread = std::thread(
-                            stress_routine, gatewayEndpoint, topic, count);
+                            stress_routine, gateways, topic, count);
                     }
                 }
             }

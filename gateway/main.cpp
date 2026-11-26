@@ -12,11 +12,14 @@ void handler(int) {
     std::cout << "\n[MAIN] Caught signal, exiting...\n";
 }
 
-int main() {
+int main(int argc, char** argv) {
     std::signal(SIGINT, handler);
     std::signal(SIGTERM, handler);
 
-    const std::string config_file = "config/gateway.conf";
+    // Run several gateways by giving each its own config (own listen port):
+    //   ./gateway                      -> config/gateway.conf
+    //   ./gateway config/gateway2.conf
+    const std::string config_file = argc > 1 ? argv[1] : "config/gateway.conf";
 
     std::vector<std::string> lines;
     if (!read_all_lines(config_file, lines) or lines.size() < 3) {
@@ -25,13 +28,15 @@ int main() {
         return 1;
     }
 
-    // listenAddr: where clients connect
-    // brokerAddr: where the dedicated broker process is listening
+    // Line 1: listenAddr, where clients connect
+    // Line 2: etcd endpoint, where brokers register (http://host:port)
+    // Lines 3+: brokers. Every gateway must list the same brokers in the
+    //           same order: the order decides which broker owns a topic.
     auto const listenAddr = lines[0];
-    auto const heartBeatPort = stoi(lines[1]);
+    auto const etcdEndpoint = lines[1];
     lines.erase(lines.begin(), lines.begin() + 2); // Remove first two lines
 
-    Gateway gw(listenAddr, lines, heartBeatPort);
+    Gateway gw(listenAddr, lines, etcdEndpoint);
 
     // Run in a thread or main loop
     std::thread gw_thread([&gw]() { gw.run(); });

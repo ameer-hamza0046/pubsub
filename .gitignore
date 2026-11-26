@@ -1,2 +1,7 @@
 build/*
 builddir/*
+logs/
+storage*.db
+*.state
+*.state.lock
+*.state.tmp

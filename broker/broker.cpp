@@ -1,54 +1,104 @@
+#include <zmq_util.hpp>
 #include <broker.hpp>
+#include <codec.hpp>
+#include <etcd_client.hpp>
 
 #include <chrono>
 #include <iostream>
 
-// Cache Size Limit
+// Message cache limits: at most 512 messages AND at most 16 MiB of
+// topics + bodies, whichever is hit first. A message bigger than 16 MiB is
+// served but not cached.
 const size_t CACHE_SIZE = 512;
+const size_t CACHE_MAX_BYTES = 16 * 1024 * 1024;
 
-Broker::Broker(const std::string& bindAddr, const std::string& gatewayHbAddr,
-               const std::string& dbNodeAddr)
+// Membership lease: etcd drops our key if we don't renew within LEASE_TTL_S.
+// 2 s is etcd's effective minimum with default election settings.
+const int LEASE_TTL_S = 2;
+const auto LEASE_RENEW_EVERY = std::chrono::milliseconds(500);
+
+Broker::Broker(const std::string& bindAddr, const std::string& etcdEndpoint,
+               const std::string& dbSpec, const std::string& cacheAddr)
     : ctx(1),
       socket(ctx, ZMQ_ROUTER),
-      db_socket(ctx, ZMQ_REQ),  // REQ because DB is REP
+      db(ctx, dbSpec, etcdEndpoint),
       bindAddr(bindAddr),
-      latest_id_cache(CACHE_SIZE),
-      msg_cache(CACHE_SIZE) {
+      msg_cache(CACHE_SIZE, CACHE_MAX_BYTES),
+      // 50 ms timeout (a hit takes ~0.1 ms); if the cache is dead, go
+      // straight to the DB and look again once a second.
+      shared_cache(ctx, cacheAddr, "Broker", 50, 1000) {
     std::cout << "[Broker] Binding data to " << bindAddr << "\n";
     socket.bind(bindAddr);
 
-    std::cout << "[Broker] Connecting to DB Node at " << dbNodeAddr << "\n";
-    db_socket.connect(dbNodeAddr);
+    std::cout << "[Broker] DB: " << db.describe() << "\n";
 
-    // Start Heartbeat
-    heartbeat_thread =
-        std::thread(&Broker::heartbeat_routine, this, gatewayHbAddr, bindAddr);
+    if (shared_cache.enabled())
+        std::cout << "[Broker] Shared cache at " << cacheAddr << "\n";
+
+    // Register in etcd and keep the lease alive
+    membership_thread = std::thread(&Broker::membership_routine, this,
+                                    etcdEndpoint, bindAddr);
 }
 
 Broker::~Broker() { close(); }
 
 void Broker::close() {
     stopRequested = true;
-    if (heartbeat_thread.joinable()) heartbeat_thread.join();
+    if (membership_thread.joinable()) membership_thread.join();
 }
 
-void Broker::heartbeat_routine(std::string gatewayHbAddr, std::string myAddr) {
-    zmq::context_t hb_ctx(1);
-    zmq::socket_t hb_sock(hb_ctx, ZMQ_PUSH);
-    hb_sock.set(zmq::sockopt::linger, 0);
-
-    try {
-        hb_sock.connect(gatewayHbAddr);
-        while (!stopRequested) {
-            zmq::message_t msg(myAddr.data(), myAddr.size());
-            try {
-                hb_sock.send(msg, zmq::send_flags::dontwait);
-            } catch (const zmq::error_t&) { /* Ignore EAGAIN */
-            }
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-        }
-    } catch (...) {
+void Broker::membership_routine(std::string etcdEndpoint, std::string myAddr) {
+    etcd::Client etcd(etcdEndpoint);
+    if (!etcd.ok()) {
+        std::cerr << "[Broker] Bad etcd endpoint '" << etcdEndpoint
+                  << "' (want http://host:port). Not registering.\n";
+        return;
     }
+    const std::string key = etcd::BROKER_PREFIX + myAddr;
+    int64_t lease = 0;  // 0 = not registered
+    bool warned = false;
+
+    while (!stopRequested) {
+        if (lease == 0) {
+            int64_t l = 0;
+            if (etcd.grant(LEASE_TTL_S, l) && etcd.put(key, myAddr, l)) {
+                lease = l;
+                warned = false;
+                std::cout << "[Broker] Registered in etcd as " << key
+                          << " (lease " << lease << ", TTL " << LEASE_TTL_S
+                          << " s)\n";
+            } else if (!warned) {
+                std::cerr << "[Broker] etcd unreachable at " << etcdEndpoint
+                          << ", retrying...\n";
+                warned = true;
+            }
+        } else {
+            int ttl = 0;
+            if (!etcd.keepalive(lease, ttl)) {
+                // Network blip: keep the lease and retry. If it lasts longer
+                // than the TTL, etcd expires the lease and we re-register.
+                if (!warned) {
+                    std::cerr << "[Broker] etcd keepalive failed, retrying...\n";
+                    warned = true;
+                }
+            } else if (ttl <= 0) {
+                std::cerr << "[Broker] Lease expired, re-registering.\n";
+                lease = 0;
+                continue;
+            } else {
+                warned = false;
+            }
+        }
+        // Sleep in small steps so shutdown is quick.
+        auto until = std::chrono::steady_clock::now() + LEASE_RENEW_EVERY;
+        while (!stopRequested && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    // Clean shutdown: delete our key now instead of waiting for the TTL, so
+    // gateways reroute immediately.
+    if (lease != 0 && etcd.revoke(lease))
+        std::cout << "[Broker] Deregistered from etcd.\n";
 }
 
 void Broker::run() {
@@ -56,7 +106,7 @@ void Broker::run() {
     while (!stopRequested) {
         zmq::pollitem_t items[] = {
             {static_cast<void*>(socket), 0, ZMQ_POLLIN, 0}};
-        zmq::poll(items, 1, std::chrono::milliseconds(100));
+        poll_nointr(items, 1, std::chrono::milliseconds(100));
 
         if (items[0].revents & ZMQ_POLLIN) {
             std::vector<zmq::message_t> parts;
@@ -79,22 +129,29 @@ void Broker::run() {
     }
 }
 
-// Helper to talk to DB Node (Blocking for simplicity)
-std::string Broker::query_db(const std::string& requestStr) {
-    try {
-        std::cout << "[Broker] Querying DB: " << requestStr << "\n";
-        zmq::message_t req(requestStr.data(), requestStr.size());
-        db_socket.send(req, zmq::send_flags::none);
-
-        zmq::message_t rep;
-        auto res = db_socket.recv(rep, zmq::recv_flags::none);
-        if (!res) return RESP_ERR;
-
-        return std::string(static_cast<char*>(rep.data()), rep.size());
-    } catch (const std::exception& e) {
-        std::cerr << "[Broker] DB Query Error: " << e.what() << "\n";
-        return RESP_ERR;
+// Ask the DB. read = a message read (a replica may answer it); otherwise
+// the master. false = no DB node answered in time.
+bool Broker::query_db(const std::string& requestStr, std::string& reply,
+                      bool read) {
+    std::cout << "[Broker] Querying DB: " << requestStr << "\n";
+    bool ok = read ? db.call_read(requestStr, reply)
+                   : db.call_master(requestStr, reply);
+    if (!ok && db_ok) {
+        std::cerr << "[Broker] DB not answering; reporting NODB to "
+                     "gateways.\n";
+        db_ok = false;
+        last_db_check = std::chrono::steady_clock::now();
     }
+    return ok;
+}
+
+// "ERR;NotMaster" / "ERR;NotReplicated" from the DB: it's failing over or
+// its replicas are down. Worth retrying, unlike a bad request.
+// "ERR;StorageError": its disk refused the write; a replicated master then
+// steps down, so a retry can succeed on the next one.
+static bool db_unavailable(const std::string& dbResp) {
+    return dbResp.rfind(RESP_ERR + DELIM + "Not", 0) == 0 ||
+           dbResp == RESP_ERR + DELIM + "StorageError";
 }
 
 std::string Broker::process_command(const std::string& payload) {
@@ -103,32 +160,58 @@ std::string Broker::process_command(const std::string& payload) {
 
     const std::string& cmd = tokens[0];
 
+    // 0. Readiness probe, answered right here. If this thread is stuck,
+    //    the PING waits in the queue and the gateway stops routing to us
+    //    even though our etcd lease is alive. If we can't reach the DB, we
+    //    say so (NODB) and the gateway routes around us too.
+    if (cmd == CMD_PING) {
+        auto now = std::chrono::steady_clock::now();
+        if (!db_ok && now - last_db_check >= std::chrono::milliseconds(300)) {
+            last_db_check = now;
+            if (db.master_ok()) {
+                db_ok = true;
+                std::cout << "[Broker] DB reachable again.\n";
+            }
+        }
+        return RESP_PONG + (tokens.size() >= 2 ? DELIM + tokens[1] : "") +
+               (db_ok ? "" : DELIM + RESP_NODB);
+    }
+
     // --------------------------------------------------------
     // 1. PUBLISH -> Write Through (DB + Cache)
     // --------------------------------------------------------
-    if (cmd == CMD_PUBLISH && tokens.size() >= 3) {
-        std::string topic = tokens[1];
-        std::string msg = tokens[2];
+    if (cmd == CMD_PUBLISH) {
+        // Any form (codec.hpp); the current one allows ';' in the message.
+        auto pub = codec::parse_publish(payload);
+        if (!pub.ok) return pub.error;
+        const std::string& topic = pub.topic;
+        const std::string& msg = pub.msg;
 
-        // A. Write to DB first (Source of Truth) to get the ID
-        // DB Protocol: PUBLISH;TOPIC;MSG
-        std::string dbResp = query_db(payload);
+        // A. Write to DB first (Source of Truth) to get the ID.
+        // The DB does the dedup: it is the one place every retry passes
+        // through, whichever gateway or broker carried it.
+        std::string dbResp;
+        if (!query_db(payload, dbResp, false)) return ERR_DB_UNAVAILABLE;
 
         auto dbParts = split(dbResp, DELIM);
         if (dbParts.empty() || dbParts[0] != RESP_ACK) {
+            if (db_unavailable(dbResp)) return ERR_DB_UNAVAILABLE;
+            // A newer instance of this producer registered: tell the client
+            // as is, so it stops (retrying can't help).
+            if (dbResp == ERR_FENCED) return ERR_FENCED;
             return RESP_ERR + DELIM + "DB_Write_Failed";
         }
 
-        // DB returns ACK;ID
+        // DB returns ACK;ID, or ACK;ID;DUP if this (producer, seq) was
+        // already stored (maybe through another broker): just acknowledge.
+        if (dbParts.size() >= 3 && dbParts[2] == RESP_DUP) {
+            std::cout << "   -> Duplicate publish ignored (original ID "
+                      << dbParts[1] << ")\n";
+            return RESP_ACK + DELIM + RESP_DUP;
+        }
         std::string new_id_str = (dbParts.size() >= 2) ? dbParts[1] : "0";
 
-        // B. Update Caches (Write Allocation)
-
-        // Cache 1: Latest ID
-        latest_id_cache.put(topic, new_id_str);
-
-        // Cache 2: The Message itself
-        // Key: "TOPIC;ID"
+        // B. Cache the message itself (Write Allocation). Key: "TOPIC;ID"
         std::string msgKey = topic + DELIM + new_id_str;
         msg_cache.put(msgKey, msg);
 
@@ -137,29 +220,38 @@ std::string Broker::process_command(const std::string& payload) {
     }
 
     // --------------------------------------------------------
-    // 2. GET LATEST ID -> Read Aside (Cache -> DB)
+    // 1b. REGISTER -> the DB master (a durable producer starting up)
     // --------------------------------------------------------
+    else if (cmd == CMD_REGISTER && tokens.size() == 2) {
+        std::string dbResp;
+        if (!query_db(payload, dbResp, false)) return ERR_DB_UNAVAILABLE;
+        if (dbResp.rfind(RESP_EPOCH + DELIM, 0) == 0) return dbResp;
+        if (db_unavailable(dbResp)) return ERR_DB_UNAVAILABLE;
+        return RESP_ERR + DELIM + "RegisterFailed";
+    }
+
+    // --------------------------------------------------------
+    // 2. GET LATEST ID -> Shared cache -> DB
+    // --------------------------------------------------------
+    // Not cached in this broker: a local copy goes stale whenever another
+    // broker writes to the topic (failover, failback, or two gateways
+    // briefly disagreeing on the owner), and this broker can't know when.
+    // The shared cache has one copy for all brokers, and the DB updates it
+    // before acking each publish, so it can't miss a write.
     else if (cmd == CMD_GET_LATEST_ID && tokens.size() >= 2) {
-        std::string topic = tokens[1];
-        std::string val;
+        // A. Shared cache
+        int id;
+        std::string msg;
+        if (shared_cache.get(tokens[1], id, msg) == CacheClient::HIT)
+            return RESP_ID + DELIM + std::to_string(id);
 
-        // A. Check Cache
-        if (latest_id_cache.get(topic, val)) {
-            return RESP_ID + DELIM + val;  // Hit
-        }
-
-        // B. Cache Miss -> Ask DB
-        // DB Protocol: GET_LATEST_ID;TOPIC
-        std::string dbResp =
-            query_db(payload);  // Returns just the ID string or -1
-
-        // C. Update Cache and Return
-        if (dbResp != "-1" && !dbResp.empty()) {
-            latest_id_cache.put(topic, dbResp);
-            return RESP_ID + DELIM + dbResp;
-        } else {
-            return RESP_ID + DELIM + "-1";
-        }
+        // B. Miss, expired, or cache down -> ask the DB (it refills the
+        //    cache). DB Protocol: GET_LATEST_ID;TOPIC -> the ID, or -1
+        std::string dbResp;
+        if (!query_db(payload, dbResp, false)) return ERR_DB_UNAVAILABLE;
+        if (dbResp.empty() || dbResp.rfind(RESP_ERR, 0) == 0)
+            return ERR_DB_UNAVAILABLE;
+        return RESP_ID + DELIM + dbResp;
     }
 
     // --------------------------------------------------------
@@ -171,16 +263,28 @@ std::string Broker::process_command(const std::string& payload) {
         std::string key = topic + DELIM + idStr;
         std::string msgVal;
 
-        // A. Check Cache
+        // A. Check the local cache
         if (msg_cache.get(key, msgVal)) {
             return RESP_MSG + DELIM + msgVal;  // Hit
         }
 
-        // B. Cache Miss -> Ask DB
-        // DB Protocol: GET_MESSAGE_BY_ID;TOPIC;ID
-        std::string dbResp = query_db(payload);
+        // B. The shared cache holds each topic's latest message, so a
+        //    broker that just took over a topic can serve it without a DB
+        //    scan (subscribers mostly read the latest message).
+        int latestId;
+        if (shared_cache.get(topic, latestId, msgVal) == CacheClient::HIT &&
+            std::to_string(latestId) == idStr) {
+            msg_cache.put(key, msgVal);
+            return RESP_MSG + DELIM + msgVal;
+        }
 
-        // C. Update Cache and Return
+        // C. Miss -> Ask the DB (a replica if there are any)
+        // DB Protocol: GET_MESSAGE_BY_ID;TOPIC;ID
+        std::string dbResp;
+        if (!query_db(payload, dbResp, true)) return ERR_DB_UNAVAILABLE;
+        if (db_unavailable(dbResp)) return ERR_DB_UNAVAILABLE;
+
+        // D. Update Cache and Return
         if (dbResp != RESP_ERR && !dbResp.empty()) {
             msg_cache.put(key, dbResp);
             return RESP_MSG + DELIM + dbResp;
